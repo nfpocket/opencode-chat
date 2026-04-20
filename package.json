@@ -1,0 +1,25 @@
+{
+  "name": "opencode-telegram-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram bot to control local OpenCode servers",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "bot": "node --enable-source-maps dist/main.js",
+    "setup-cli": "node --enable-source-maps dist/cli.js"
+  },
+  "dependencies": {
+    "@chat-adapter/state-memory": "^4.26.0",
+    "@chat-adapter/telegram": "^4.26.0",
+    "@opencode-ai/sdk": "^1.14.19",
+    "chat": "^4.26.0",
+    "commander": "^14.0.1",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/node": "^24.7.2",
+    "typescript": "^5.9.3"
+  }
+}
