@@ -1,7 +1,7 @@
 import type { Session } from "@opencode-ai/sdk"
 
 import type { ServerConfig } from "../config/schema.js"
-import type { ServerStatus } from "../opencode/client.js"
+import type { ServerStatus, SessionProgress } from "../opencode/client.js"
 import { truncate } from "../util/text.js"
 
 export function formatHelpText(): string {
@@ -16,6 +16,7 @@ export function formatHelpText(): string {
     "/new [title] - create a new session",
     "/session <id> - switch to a session",
     "/abort - abort the active session",
+    "/status - show the latest active output block",
     "/refresh - refresh current status",
     "/prompt <text> - prompt the active session",
     "",
@@ -83,6 +84,43 @@ export function formatPromptReply(input: {
 
   if (input.errorText) {
     lines.push(`Error: ${input.errorText}`)
+  }
+
+  return lines.join("\n")
+}
+
+export function formatPromptStatus(input: {
+  server: ServerConfig
+  sessionId: string
+  progress: SessionProgress
+}): string {
+  const lines = [
+    `Server: ${input.server.name}`,
+    `Session: ${input.sessionId}`,
+  ]
+
+  if (input.progress.status) {
+    if (input.progress.status.type === "busy") {
+      lines.unshift("Status: working")
+    } else if (input.progress.status.type === "retry") {
+      lines.unshift(`Status: retrying (${input.progress.status.attempt})`)
+      lines.push(`Retry: ${input.progress.status.message}`)
+    } else {
+      lines.unshift("Status: idle")
+    }
+  }
+
+  if (input.progress.outputText.trim()) {
+    lines.push("")
+    lines.push(truncate(input.progress.outputText.trim(), 3000))
+  } else {
+    lines.push("")
+    lines.push("No assistant output yet.")
+  }
+
+  if (input.progress.errorText) {
+    lines.push("")
+    lines.push(`Error: ${input.progress.errorText}`)
   }
 
   return lines.join("\n")

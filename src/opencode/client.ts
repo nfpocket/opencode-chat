@@ -1,4 +1,12 @@
-import { createOpencodeClient, type OpencodeClient, type Session } from "@opencode-ai/sdk"
+import {
+  createOpencodeClient,
+  type AssistantMessage,
+  type Message,
+  type OpencodeClient,
+  type Part,
+  type Session,
+  type SessionStatus,
+} from "@opencode-ai/sdk"
 
 import { type ServerConfig } from "../config/schema.js"
 
@@ -120,7 +128,20 @@ export type PromptResult = {
   messageId?: string
 }
 
-function extractPartsText(parts: Array<{ type: string; text?: string; state?: { status?: string; title?: string; output?: string; error?: string } }>): string {
+export type SessionMessageRecord = {
+  info: Message
+  parts: Part[]
+}
+
+export type SessionProgress = {
+  status?: SessionStatus
+  messageId?: string
+  outputText: string
+  errorText?: string
+  completed: boolean
+}
+
+function extractPartsText(parts: Array<{ type: string; text?: string; tool?: string; state?: { status?: string; title?: string; output?: string; error?: string } }>): string {
   const lines: string[] = []
 
   for (const part of parts) {
@@ -134,12 +155,84 @@ function extractPartsText(parts: Array<{ type: string; text?: string; state?: { 
       continue
     }
 
+    if (part.type === "tool" && part.state?.status === "running") {
+      lines.push(`[tool running] ${part.state.title ?? part.tool}`)
+      continue
+    }
+
+    if (part.type === "tool" && part.state?.status === "pending") {
+      lines.push(`[tool pending] ${part.tool}`)
+      continue
+    }
+
     if (part.type === "tool" && part.state?.status === "error") {
       lines.push(`[tool error] ${part.state.error ?? "unknown error"}`)
     }
   }
 
   return lines.join("\n\n").trim()
+}
+
+function isAssistantMessage(message: Message): message is AssistantMessage {
+  return message.role === "assistant"
+}
+
+function findLatestAssistantMessage(messages: SessionMessageRecord[], previousMessageId?: string): SessionMessageRecord | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (!message || !isAssistantMessage(message.info)) continue
+    if (previousMessageId && message.info.id === previousMessageId) return undefined
+    return message
+  }
+
+  return undefined
+}
+
+export async function getSessionStatus(server: ServerConfig, sessionId: string): Promise<SessionStatus | undefined> {
+  const client = createServerClient(server)
+  const result = await client.session.status()
+  return result.data?.[sessionId]
+}
+
+export async function listSessionMessages(server: ServerConfig, sessionId: string): Promise<SessionMessageRecord[]> {
+  const client = createServerClient(server)
+  const result = await client.session.messages({ path: { id: sessionId } })
+  return (result.data ?? []) as SessionMessageRecord[]
+}
+
+export async function getLatestAssistantMessage(server: ServerConfig, sessionId: string, previousMessageId?: string): Promise<SessionMessageRecord | undefined> {
+  const messages = await listSessionMessages(server, sessionId)
+  return findLatestAssistantMessage(messages, previousMessageId)
+}
+
+export async function getSessionProgress(server: ServerConfig, sessionId: string, previousMessageId?: string): Promise<SessionProgress> {
+  const [status, assistantMessage] = await Promise.all([
+    getSessionStatus(server, sessionId),
+    getLatestAssistantMessage(server, sessionId, previousMessageId),
+  ])
+
+  const outputText = assistantMessage ? extractPartsText(assistantMessage.parts as Array<{ type: string; text?: string; tool?: string; state?: { status?: string; title?: string; output?: string; error?: string } }>) : ""
+  const info = assistantMessage?.info
+  const error = info && "error" in info ? info.error : undefined
+  const errorText = error ? `${error.name ?? "Error"}: ${error.data?.message ?? "unknown error"}` : undefined
+
+  return {
+    status,
+    messageId: assistantMessage?.info.id,
+    outputText,
+    errorText,
+    completed: Boolean(info && isAssistantMessage(info) && info.time.completed),
+  }
+}
+
+export async function promptSessionAsync(server: ServerConfig, sessionId: string, text: string): Promise<void> {
+  const client = createServerClient(server)
+  await client.session.promptAsync({
+    path: { id: sessionId },
+    body: {
+      parts: [{ type: "text", text }],
+    },
+  })
 }
 
 export async function promptSession(server: ServerConfig, sessionId: string, text: string): Promise<PromptResult> {
@@ -156,7 +249,7 @@ export async function promptSession(server: ServerConfig, sessionId: string, tex
     throw new Error("OpenCode returned no response")
   }
 
-  const outputText = extractPartsText(data.parts as Array<{ type: string; text?: string; state?: { status?: string; title?: string; output?: string; error?: string } }>)
+  const outputText = extractPartsText(data.parts as Array<{ type: string; text?: string; tool?: string; state?: { status?: string; title?: string; output?: string; error?: string } }>)
   const info = data.info as { id?: string; error?: { name?: string; data?: { message?: string } } }
   const errorText = info.error ? `${info.error.name ?? "Error"}: ${info.error.data?.message ?? "unknown error"}` : undefined
 

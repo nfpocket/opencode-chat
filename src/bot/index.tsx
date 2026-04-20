@@ -6,18 +6,33 @@ import { createMemoryState } from "@chat-adapter/state-memory"
 import type { Session } from "@opencode-ai/sdk"
 
 import { currentContextCard, serversCard, sessionsCard } from "./keyboards.js"
-import { formatCurrentText, formatHelpText, formatPromptReply, formatSessionsText } from "./format.js"
+import { formatCurrentText, formatHelpText, formatPromptReply, formatPromptStatus, formatSessionsText } from "./format.js"
 import { parseCommand, sessionTitleFromPrompt } from "./commands.js"
 import { getDefaultServer, requireConfig, findServer } from "../config/store.js"
 import type { BotConfig, ServerConfig } from "../config/schema.js"
 import { RuntimeStateStore } from "../state/runtime.js"
-import { abortSession, createSession, getServerStatus, getSession, listSessions, promptSession } from "../opencode/client.js"
+import { abortSession, createSession, getLatestAssistantMessage, getServerStatus, getSession, getSessionProgress, getSessionStatus, listSessions, promptSessionAsync } from "../opencode/client.js"
 import { chunkText } from "../util/text.js"
 
 type BotDeps = {
   config: BotConfig
   runtime: RuntimeStateStore
 }
+
+type PromptThread = {
+  channelId: string
+  post(message: string): Promise<unknown>
+}
+
+type ActivePrompt = {
+  state: "starting" | "running"
+  sessionId?: string
+  server?: ServerConfig
+  previousAssistantMessageId?: string
+  lastPostedText?: string
+}
+
+const STATUS_POLL_INTERVAL_MS = 5000
 
 function chatKeyForThread(thread: { channelId: string }): string {
   return thread.channelId
@@ -72,6 +87,92 @@ async function sendText(thread: { post(message: string): Promise<unknown> }, tex
   }
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function showPromptStatus(thread: PromptThread, deps: BotDeps, activePrompts: Map<string, ActivePrompt>, chatKey: string): Promise<void> {
+  const active = activePrompts.get(chatKey)
+  if (active?.state === "starting") {
+    await sendText(thread, "A request is starting. Try /status again in a moment.")
+    return
+  }
+
+  if (active?.state === "running" && active.server && active.sessionId) {
+    const progress = await getSessionProgress(active.server, active.sessionId, active.previousAssistantMessageId)
+    await sendText(thread, formatPromptStatus({
+      server: active.server,
+      sessionId: active.sessionId,
+      progress,
+    }))
+    return
+  }
+
+  const server = await resolveActiveServer(deps, chatKey)
+  const session = await resolveActiveSession(deps, chatKey, server)
+  if (!session) {
+    await sendText(thread, "No active session selected.")
+    return
+  }
+
+  const progress = await getSessionProgress(server, session.id)
+  await sendText(thread, formatPromptStatus({
+    server,
+    sessionId: session.id,
+    progress,
+  }))
+}
+
+async function watchPrompt(thread: PromptThread, activePrompts: Map<string, ActivePrompt>, chatKey: string, text: string): Promise<void> {
+  const active = activePrompts.get(chatKey)
+  if (!active || active.state !== "running" || !active.server || !active.sessionId) return
+
+  try {
+    await promptSessionAsync(active.server, active.sessionId, text)
+
+    for (;;) {
+      await sleep(STATUS_POLL_INTERVAL_MS)
+
+      const current = activePrompts.get(chatKey)
+      if (!current || current.state !== "running" || current.sessionId !== active.sessionId) return
+
+      const progress = await getSessionProgress(active.server, active.sessionId, active.previousAssistantMessageId)
+      const statusText = formatPromptStatus({
+        server: active.server,
+        sessionId: active.sessionId,
+        progress,
+      })
+
+      if (progress.status?.type !== "idle" && progress.outputText.trim() && statusText !== current.lastPostedText) {
+        await sendText(thread, statusText)
+        current.lastPostedText = statusText
+      }
+
+      if (progress.status?.type === "idle" || progress.completed || progress.errorText) {
+        const finalProgress = progress.completed || progress.errorText
+          ? progress
+          : await getSessionProgress(active.server, active.sessionId, active.previousAssistantMessageId)
+
+        await sendText(thread, formatPromptReply({
+          server: active.server,
+          sessionId: active.sessionId,
+          outputText: finalProgress.outputText,
+          errorText: finalProgress.errorText,
+        }))
+        return
+      }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    await sendText(thread, `Request failed: ${message}`)
+  } finally {
+    const current = activePrompts.get(chatKey)
+    if (current && current.sessionId === active.sessionId) {
+      activePrompts.delete(chatKey)
+    }
+  }
+}
+
 async function showCurrent(thread: { channelId: string; post(message: string | ReturnType<typeof currentContextCard>): Promise<unknown> }, deps: BotDeps): Promise<void> {
   const chatKey = chatKeyForThread(thread)
   const server = await resolveActiveServer(deps, chatKey)
@@ -116,22 +217,48 @@ async function ensureSession(deps: BotDeps, chatKey: string, server: ServerConfi
   return session.id
 }
 
-async function runPrompt(thread: { channelId: string; post(message: string): Promise<unknown> }, deps: BotDeps, text: string): Promise<void> {
+async function runPrompt(thread: PromptThread, deps: BotDeps, activePrompts: Map<string, ActivePrompt>, text: string): Promise<void> {
   const chatKey = chatKeyForThread(thread)
-  const server = await resolveActiveServer(deps, chatKey)
-  const sessionId = await ensureSession(deps, chatKey, server, sessionTitleFromPrompt(text))
+  const existing = activePrompts.get(chatKey)
+  if (existing?.state === "starting") {
+    await sendText(thread, "A request is already starting for this chat. Use /status in a moment for progress.")
+    return
+  }
+  if (existing?.state === "running" && existing.sessionId) {
+    await sendText(thread, `A request is already running for session ${existing.sessionId}. Use /status for the latest output or /abort to stop it.`)
+    return
+  }
 
-  await thread.post("Working...")
-  const result = await promptSession(server, sessionId, text)
-  await sendText(thread, formatPromptReply({
-    server,
-    sessionId: result.sessionId,
-    outputText: result.outputText,
-    errorText: result.errorText,
-  }))
+  activePrompts.set(chatKey, { state: "starting" })
+
+  try {
+    const server = await resolveActiveServer(deps, chatKey)
+    const sessionId = await ensureSession(deps, chatKey, server, sessionTitleFromPrompt(text))
+    const status = await getSessionStatus(server, sessionId)
+    if (status?.type === "busy") {
+      activePrompts.delete(chatKey)
+      await sendText(thread, `Session ${sessionId} is already busy. Use /status for the latest output or /abort to stop it.`)
+      return
+    }
+
+    const previousAssistant = await getLatestAssistantMessage(server, sessionId)
+    const activePrompt: ActivePrompt = {
+      state: "running",
+      sessionId,
+      server,
+      previousAssistantMessageId: previousAssistant?.info.id,
+    }
+    activePrompts.set(chatKey, activePrompt)
+
+    await sendText(thread, `Working on it for session ${sessionId}. I will post progress updates here. Use /status for the latest block.`)
+    void watchPrompt(thread, activePrompts, chatKey, text)
+  } catch (error) {
+    activePrompts.delete(chatKey)
+    throw error
+  }
 }
 
-async function handleCommand(thread: { channelId: string; post(message: string | ReturnType<typeof currentContextCard> | ReturnType<typeof serversCard> | ReturnType<typeof sessionsCard>): Promise<unknown> }, deps: BotDeps, text: string): Promise<boolean> {
+async function handleCommand(thread: { channelId: string; post(message: string | ReturnType<typeof currentContextCard> | ReturnType<typeof serversCard> | ReturnType<typeof sessionsCard>): Promise<unknown> }, deps: BotDeps, activePrompts: Map<string, ActivePrompt>, text: string): Promise<boolean> {
   const command = parseCommand(text)
   if (!command) return false
 
@@ -151,6 +278,10 @@ async function handleCommand(thread: { channelId: string; post(message: string |
       await showServers(thread, deps)
       return true
     case "use": {
+      if (activePrompts.has(chatKey)) {
+        await sendText(thread, "Cannot switch servers while a request is running. Use /status to check progress or /abort to stop it first.")
+        return true
+      }
       if (!command.args) {
         await sendText(thread, "Usage: /use <server>")
         return true
@@ -169,6 +300,10 @@ async function handleCommand(thread: { channelId: string; post(message: string |
       await showSessions(thread, deps)
       return true
     case "new": {
+      if (activePrompts.has(chatKey)) {
+        await sendText(thread, "Cannot create a new session while a request is running. Use /status to check progress or /abort to stop it first.")
+        return true
+      }
       const server = await resolveActiveServer(deps, chatKey)
       const session = await createSession(server, command.args || undefined)
       await setActiveSession(deps, chatKey, session.id)
@@ -176,6 +311,10 @@ async function handleCommand(thread: { channelId: string; post(message: string |
       return true
     }
     case "session": {
+      if (activePrompts.has(chatKey)) {
+        await sendText(thread, "Cannot switch sessions while a request is running. Use /status to check progress or /abort to stop it first.")
+        return true
+      }
       if (!command.args) {
         await sendText(thread, "Usage: /session <id>")
         return true
@@ -191,6 +330,19 @@ async function handleCommand(thread: { channelId: string; post(message: string |
       return true
     }
     case "abort": {
+      const active = activePrompts.get(chatKey)
+      if (active?.state === "starting") {
+        await sendText(thread, "The request is still starting. Try /abort again in a moment.")
+        return true
+      }
+      if (active?.state === "running" && active.server && active.sessionId) {
+        const aborted = await abortSession(active.server, active.sessionId)
+        if (aborted) {
+          activePrompts.delete(chatKey)
+        }
+        await sendText(thread, aborted ? `Aborted session ${active.sessionId}` : `No running operation to abort for ${active.sessionId}`)
+        return true
+      }
       const server = await resolveActiveServer(deps, chatKey)
       const current = await deps.runtime.getChat(chatKey)
       if (!current.sessionId) {
@@ -201,6 +353,9 @@ async function handleCommand(thread: { channelId: string; post(message: string |
       await sendText(thread, aborted ? `Aborted session ${current.sessionId}` : `No running operation to abort for ${current.sessionId}`)
       return true
     }
+    case "status":
+      await showPromptStatus(thread, deps, activePrompts, chatKey)
+      return true
     case "refresh":
       await showCurrent(thread, deps)
       return true
@@ -209,7 +364,7 @@ async function handleCommand(thread: { channelId: string; post(message: string |
         await sendText(thread, "Usage: /prompt <text>")
         return true
       }
-      await runPrompt(thread, deps, command.args)
+      await runPrompt(thread, deps, activePrompts, command.args)
       return true
     default:
       await sendText(thread, `Unknown command: /${command.name}`)
@@ -233,6 +388,7 @@ export async function createBot() {
   })
 
   const deps: BotDeps = { config, runtime }
+  const activePrompts = new Map<string, ActivePrompt>()
 
   bot.onDirectMessage(async (thread, message) => {
     try {
@@ -242,9 +398,9 @@ export async function createBot() {
     }
 
     await thread.subscribe()
-    const handled = await handleCommand(thread, deps, message.text)
+    const handled = await handleCommand(thread, deps, activePrompts, message.text)
     if (!handled) {
-      await runPrompt(thread, deps, message.text)
+      await runPrompt(thread, deps, activePrompts, message.text)
     }
   })
 
@@ -255,9 +411,9 @@ export async function createBot() {
       return
     }
 
-    const handled = await handleCommand(thread, deps, message.text)
+    const handled = await handleCommand(thread, deps, activePrompts, message.text)
     if (!handled) {
-      await runPrompt(thread, deps, message.text)
+      await runPrompt(thread, deps, activePrompts, message.text)
     }
   })
 
@@ -288,6 +444,10 @@ export async function createBot() {
     }
 
     if (event.actionId === "new_session") {
+      if (activePrompts.has(chatKey)) {
+        await sendText(event.thread, "Cannot create a new session while a request is running. Use /status to check progress or /abort to stop it first.")
+        return
+      }
       const server = await resolveActiveServer(deps, chatKey)
       const session = await createSession(server)
       await setActiveSession(deps, chatKey, session.id)
@@ -296,6 +456,19 @@ export async function createBot() {
     }
 
     if (event.actionId === "abort_session") {
+      const active = activePrompts.get(chatKey)
+      if (active?.state === "starting") {
+        await sendText(event.thread, "The request is still starting. Try abort again in a moment.")
+        return
+      }
+      if (active?.state === "running" && active.server && active.sessionId) {
+        const aborted = await abortSession(active.server, active.sessionId)
+        if (aborted) {
+          activePrompts.delete(chatKey)
+        }
+        await sendText(event.thread, aborted ? `Aborted session ${active.sessionId}` : `No running operation to abort for ${active.sessionId}`)
+        return
+      }
       const server = await resolveActiveServer(deps, chatKey)
       const chatState = await runtime.getChat(chatKey)
       if (!chatState.sessionId) {
@@ -308,6 +481,10 @@ export async function createBot() {
     }
 
     if (event.actionId === "pick_server") {
+      if (activePrompts.has(chatKey)) {
+        await sendText(event.thread, "Cannot switch servers while a request is running. Use /status to check progress or /abort to stop it first.")
+        return
+      }
       const index = Number(event.value)
       const server = deps.config.servers[index]
       if (!server) {
@@ -321,6 +498,10 @@ export async function createBot() {
     }
 
     if (event.actionId === "pick_session") {
+      if (activePrompts.has(chatKey)) {
+        await sendText(event.thread, "Cannot switch sessions while a request is running. Use /status to check progress or /abort to stop it first.")
+        return
+      }
       const index = Number(event.value)
       const chatState = await runtime.getChat(chatKey)
       const sessionId = chatState.sessionMenu[index]
